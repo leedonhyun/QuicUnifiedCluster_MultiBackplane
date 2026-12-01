@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="ko">
+
+<head>
+  <meta charset="UTF-8" />
+  <title>QUIC + 다중 서버 백플레인(Redis / Postgres / NATS) 하이브리드 채팅</title>
+  <style>
+    body {
+      font-family: sans-serif;
+      max-width: 780px;
+      margin: 24px auto;
+    }
+
+    #chatBox {
+      border: 1px solid #ccc;
+      height: 360px;
+      overflow-y: auto;
+      padding: 12px;
+      background: #fafafa;
+      margin: 12px 0;
+      line-height: 1.5;
+    }
+
+    .history {
+      color: #555;
+    }
+
+    .live {
+      color: #0b57d0;
+      font-weight: 500;
+    }
+
+    .file-link {
+      color: #0d652d;
+      font-weight: 600;
+    }
+
+    .row {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+
+    input {
+      flex: 1;
+      padding: 8px;
+    }
+
+    button {
+      padding: 8px 14px;
+      cursor: pointer;
+    }
+
+    .hint {
+      font-size: 12px;
+      color: #666;
+      margin-top: -4px;
+      margin-bottom: 8px;
+    }
+  </style>
+</head>
+
+<body>
+  <h2>QUIC 클러스터 실시간 채팅 + 하이브리드 파일 공유</h2>
+  <div class="row">
+    <input id="roomInput" value="room-101" placeholder="방 ID" />
+    <button id="btnConnect">QUIC 접속 및 방 입장</button>
+  </div>
+
+  <div id="chatBox"></div>
+
+  <div class="row">
+    <input id="msgInput" placeholder="메시지를 입력하세요..." disabled />
+    <button id="btnSend" disabled>전송</button>
+  </div>
+  <div class="row">
+    <input type="file" id="fileInput" disabled />
+    <button id="btnSendFile" disabled>파일 전송</button>
+  </div>
+  <div class="hint">
+    * 5MB 이하: WebTransport 직접 릴레이 / 5MB 초과: HTTP/3 스트리밍 업로드 + Range 다운로드 (Redis / Postgres / NATS 백플레인 지원)
+  </div>
+
+  <script>
+    const chatBox = document.getElementById("chatBox");
+    const roomInput = document.getElementById("roomInput");
+    const msgInput = document.getElementById("msgInput");
+    const btnConnect = document.getElementById("btnConnect");
+    const btnSend = document.getElementById("btnSend");
+    const fileInput = document.getElementById("fileInput");
+    const btnSendFile = document.getElementById("btnSendFile");
+
+    const LARGE_FILE_THRESHOLD = 5 * 1024 * 1024;
+
+    let transport = null;
+    let bidiWriter = null;
+    let pingTimer = null;
+    let isConnecting = false;
+    const encoder = new TextEncoder();
+    const currentUserId = "user-" + Math.floor(Math.random() * 10000);
+
+    const formatSize = (bytes) => {
+      if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(2) + " MB";
+      return (bytes / 1024).toFixed(1) + " KB";
+    };
+
+    const appendLine = (text, cssClass = "") => {
+      const div = document.createElement("div");
+      div.className = cssClass;
+      div.textContent = text;
+      chatBox.appendChild(div);
+      chatBox.scrollTop = chatBox.scrollHeight;
+    };
+
+    const appendFileLinkLine = (prefix, from, fileName, fileSize, url, ts, cssClass = "file-link") => {
+      const div = document.createElement("div");
+      div.className = cssClass;
+      const timeStr = ts ? ` (${new Date(ts).toLocaleTimeString()})` : "";
+      div.innerHTML = `${prefix} ${from}: <a href="${url}" download="${fileName}">${fileName}</a> (${formatSize(fileSize)})${timeStr}`;
+      chatBox.appendChild(div);
+      chatBox.scrollTop = chatBox.scrollHeight;
+    };
+
+    const renderHistoryMessage = (m) => {
+      if (typeof m.data === "string" && m.data.startsWith("__FILE_LINK__|")) {
+        const parts = m.data.split("|");
+        if (parts.length >= 4) {
+          appendFileLinkLine("[이전 파일]", m.from, parts[1], Number(parts[2]) || 0, parts[3], m.ts, "history");
+          return;
+        }
+      }
+      appendLine(`[이전] ${m.from}: ${m.data} (${new Date(m.ts).toLocaleTimeString()})`, "history");
+    };
+
+    async function handleIncomingUniStream(stream) {
+      const reader = stream.getReader();
+      const { value: firstChunk, done } = await reader.read();
+      if (done || !firstChunk) return;
+
+      if (firstChunk[0] === 0x7b || firstChunk[0] === 0xef) {
+        const decoder = new TextDecoder();
+        let buffer = decoder.decode(firstChunk, { stream: true });
+        while (true) {
+          const { value, done: streamDone } = await reader.read();
+          if (streamDone) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop();
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            const pkt = JSON.parse(line);
+            if (pkt.type === "PING") continue;
+            if (pkt.type === "CHAT") {
+              const nodeTag = pkt.node ? `[${pkt.node}] ` : "";
+              appendLine(
+                `[실시간] ${nodeTag}${pkt.from}: ${pkt.data} (${new Date(pkt.ts).toLocaleTimeString()})`,
+                "live"
+              );
+            } else if (pkt.type === "FILE_LINK") {
+              appendFileLinkLine(
+                "[대용량 공유]",
+                pkt.from,
+                pkt.fileName,
+                pkt.fileSize,
+                pkt.url,
+                pkt.ts,
+                "file-link"
+              );
+            }
+          }
+        }
+        return;
+      }
+
+      let pending = firstChunk;
+      const readExact = async (size) => {
+        while (pending.byteLength < size) {
+          const { value, done: d } = await reader.read();
+          if (d) throw new Error("스트림이 예상보다 일찍 종료됨");
+          const merged = new Uint8Array(pending.byteLength + value.byteLength);
+          merged.set(pending, 0);
+          merged.set(value, pending.byteLength);
+          pending = merged;
+        }
+        const result = pending.slice(0, size);
+        pending = pending.slice(size);
+        return result;
+      };
+
+      const lenBytes = await readExact(4);
+      const metaLen = new DataView(lenBytes.buffer).getUint32(0, false);
+      const metaBytes = await readExact(metaLen);
+      const meta = JSON.parse(new TextDecoder().decode(metaBytes));
+
+      const chunks = [];
+      if (pending.byteLength > 0) chunks.push(pending);
+      while (true) {
+        const { value, done: fileDone } = await reader.read();
+        if (fileDone) break;
+        chunks.push(value);
+      }
+
+      const blob = new Blob(chunks, { type: meta.mimeType });
+      const url = URL.createObjectURL(blob);
+      appendFileLinkLine("[실시간 파일]", meta.from, meta.fileName, meta.fileSize, url, null, "live");
+    }
+
+    async function connectAndJoin(userId, roomId) {
+      if (isConnecting) return;
+      isConnecting = true;
+
+      try {
+        if (pingTimer) {
+          clearInterval(pingTimer);
+          pingTimer = null;
+        }
+
+        if (transport) {
+          try { transport.close(); } catch { }
+          transport = null;
+          bidiWriter = null;
+        }
+
+        transport = new WebTransport(
+          `https://${window.location.host}/wt/unified?userId=${userId}`
+        );
+        await transport.ready;
+        appendLine(`[시스템] QUIC 연결 완료 (${userId})`);
+
+        (async () => {
+          try {
+            const reader = transport.incomingUnidirectionalStreams.getReader();
+            while (true) {
+              const { value: stream, done } = await reader.read();
+              if (done) break;
+              handleIncomingUniStream(stream);
+            }
+          } catch (e) {
+            console.warn("단방향 스트림 종료:", e);
+          }
+        })();
+
+        const chatStream = await transport.createBidirectionalStream();
+        bidiWriter = chatStream.writable.getWriter();
+
+        (async () => {
+          try {
+            const reader = chatStream.readable
+              .pipeThrough(new TextDecoderStream())
+              .getReader();
+            let buffer = "";
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buffer += value;
+              const lines = buffer.split("\n");
+              buffer = lines.pop();
+              for (const line of lines) {
+                if (!line.trim()) continue;
+                const pkt = JSON.parse(line);
+                if (pkt.type === "HISTORY") {
+                  appendLine(
+                    `--- 최근 메시지 ${pkt.messages.length}건 로드됨 ---`,
+                    "history"
+                  );
+                  for (const m of pkt.messages) {
+                    renderHistoryMessage(m);
+                  }
+                  appendLine(`------------------------------------`, "history");
+                }
+              }
+            }
+          } catch (e) {
+            console.warn("양방향 스트림 종료:", e);
+          }
+        })();
+
+        await bidiWriter.write(
+          encoder.encode(
+            JSON.stringify({ type: "SUBSCRIBE", target: roomId, data: "" }) + "\n"
+          )
+        );
+
+        pingTimer = setInterval(async () => {
+          try {
+            if (bidiWriter) {
+              await bidiWriter.write(
+                encoder.encode(
+                  JSON.stringify({ type: "PING", target: "", data: "" }) + "\n"
+                )
+              );
+            }
+          } catch {
+            clearInterval(pingTimer);
+          }
+        }, 20000);
+      } finally {
+        isConnecting = false;
+      }
+    }
+
+    btnConnect.onclick = async () => {
+      btnConnect.disabled = true;
+      try {
+        chatBox.innerHTML = "";
+        const roomId = roomInput.value.trim() || "room-101";
+        await connectAndJoin(currentUserId, roomId);
+        msgInput.disabled = false;
+        btnSend.disabled = false;
+        fileInput.disabled = false;
+        btnSendFile.disabled = false;
+      } catch (err) {
+        appendLine("[오류] " + err, "history");
+      } finally {
+        btnConnect.disabled = false;
+      }
+    };
+
+    const sendMessage = async () => {
+      const text = msgInput.value.trim();
+      if (!text) return;
+      const roomId = roomInput.value.trim() || "room-101";
+      const payload =
+        JSON.stringify({ type: "CHAT", target: roomId, data: text }) + "\n";
+
+      try {
+        if (!bidiWriter) throw new Error("Not connected");
+        await bidiWriter.ready;
+        await bidiWriter.write(encoder.encode(payload));
+        msgInput.value = "";
+      } catch (err) {
+        appendLine("[재연결] 세션이 만료되어 다시 연결합니다...", "history");
+        try {
+          await connectAndJoin(currentUserId, roomId);
+          await bidiWriter.ready;
+          await bidiWriter.write(encoder.encode(payload));
+          msgInput.value = "";
+        } catch (retryErr) {
+          appendLine("[전송 오류] 재연결 실패: " + retryErr, "history");
+        }
+      }
+    };
+
+    btnSendFile.onclick = async () => {
+      const file = fileInput.files[0];
+      if (!file || !transport) return;
+
+      const roomId = roomInput.value.trim() || "room-101";
+      btnSendFile.disabled = true;
+
+      try {
+        if (file.size <= LARGE_FILE_THRESHOLD) {
+          const fileStream = await transport.createBidirectionalStream();
+          const writer = fileStream.writable.getWriter();
+
+          const metaJson = JSON.stringify({
+            type: "FILE",
+            roomId: roomId,
+            from: currentUserId,
+            fileName: file.name,
+            fileSize: file.size,
+            mimeType: file.type || "application/octet-stream",
+          });
+          const metaBytes = encoder.encode(metaJson);
+          const headerLenBuf = new ArrayBuffer(4);
+          new DataView(headerLenBuf).setUint32(0, metaBytes.byteLength, false);
+
+          await writer.write(new Uint8Array(headerLenBuf));
+          await writer.write(metaBytes);
+
+          const reader = file.stream().getReader();
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            await writer.write(value);
+          }
+
+          await writer.close();
+          appendLine(`[소용량 전송 완료] ${file.name} (${formatSize(file.size)})`, "live");
+        } else {
+          // HTTP/3 네이티브 fetch + ReadableStream 업로드 (대용량 진행률 표시 및 교착 방지)
+          const statusDiv = document.createElement("div");
+          statusDiv.className = "file-link";
+          statusDiv.textContent = `[대용량 업로드 중] ${file.name} (0.0% / ${formatSize(file.size)})`;
+          chatBox.appendChild(statusDiv);
+          chatBox.scrollTop = chatBox.scrollHeight;
+
+          const uploadUrl = `/api/files/upload?roomId=${encodeURIComponent(roomId)}&userId=${encodeURIComponent(currentUserId)}&fileName=${encodeURIComponent(file.name)}`;
+
+          let uploadedBytes = 0;
+          let lastUiUpdate = 0;
+
+          const progressStream = file.stream().pipeThrough(
+            new TransformStream({
+              transform(chunk, controller) {
+                uploadedBytes += chunk.byteLength;
+                const now = performance.now();
+                if (now - lastUiUpdate > 150 || uploadedBytes >= file.size) {
+                  lastUiUpdate = now;
+                  const pct = ((uploadedBytes / file.size) * 100).toFixed(1);
+                  statusDiv.textContent = `[대용량 업로드 중] ${file.name} (${pct}% / ${formatSize(file.size)})`;
+                }
+                controller.enqueue(chunk);
+              },
+            })
+          );
+
+          const res = await fetch(uploadUrl, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/octet-stream",
+              "Content-Length": file.size.toString(),
+            },
+            body: progressStream,
+            duplex: "half",
+          });
+
+          if (!res.ok) {
+            const errText = await res.text();
+            throw new Error(`HTTP ${res.status}: ${errText}`);
+          }
+
+          statusDiv.textContent = `[대용량 업로드 완료] ${file.name} (${formatSize(file.size)})`;
+        }
+
+        fileInput.value = "";
+      } catch (err) {
+        appendLine("[파일 전송 오류] " + err, "history");
+      } finally {
+        btnSendFile.disabled = false;
+      }
+    };
+
+    btnSend.onclick = sendMessage;
+    msgInput.onkeydown = (e) => {
+      if (e.key === "Enter") sendMessage();
+    };
+  </script>
+</body>
+
+</html>
